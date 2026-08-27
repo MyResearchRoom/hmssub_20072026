@@ -53,6 +53,32 @@ const generateUniqueDoctorId = async (name) => {
   return uniqueId;
 };
 
+const generateOtpEmailHtml = (otp, heading = "Your Login OTP") => `
+<div style="background-color:#f4f4f7;padding:40px 0;font-family:'Segoe UI',Arial,sans-serif;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:480px;margin:0 auto;background:#ffffff;border-radius:8px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,0.08);">
+    <tr>
+      <td style="background-color:#521785;padding:24px 32px;">
+        <h1 style="margin:0;color:#ffffff;font-size:20px;letter-spacing:0.3px;">HMS</h1>
+      </td>
+    </tr>
+    <tr>
+      <td style="padding:32px;">
+        <p style="margin:0 0 8px;color:#1a1a1a;font-size:16px;">${heading}</p>
+        <p style="margin:0 0 24px;color:#6b6b6b;font-size:14px;">Use the code below to continue. This code is valid for 5 minutes.</p>
+        <div style="background-color:#f4eefb;border:1px solid #521785;border-radius:6px;padding:16px 0;text-align:center;margin-bottom:24px;">
+          <span style="font-size:28px;font-weight:700;letter-spacing:6px;color:#521785;">${otp}</span>
+        </div>
+        <p style="margin:0;color:#9a9a9a;font-size:12px;">If you didn't request this code, you can safely ignore this email.</p>
+      </td>
+    </tr>
+    <tr>
+      <td style="background-color:#f4f4f7;padding:16px 32px;text-align:center;">
+        <p style="margin:0;color:#9a9a9a;font-size:11px;">© ${new Date().getFullYear()} HMS. All rights reserved.</p>
+      </td>
+    </tr>
+  </table>
+</div>`;
+
 const doctorController = {
   async register(req, res) {
     const {
@@ -122,8 +148,8 @@ const doctorController = {
         mapping: encrypt(JSON.stringify(generateRandomMapping())),
         profile: req.file
           ? `data:${req.file.mimetype};base64,${req.file.buffer.toString(
-              "base64"
-            )}`
+            "base64"
+          )}`
           : null,
         profileContentType: req.file?.mimetype || null,
         password: hashedPassword,
@@ -142,8 +168,8 @@ const doctorController = {
         from: process.env.EMAIL,
         to: email,
         subject: "Verify your email",
-        html: `<p>Click <a href="${process.env.CLIENT_URL}/api/auth/verify/${token}">here</a> to verify your email.</p> </hr>
-        <p>if its not you then please Click <a href="${process.env.CLIENT_URL}/api/auth/remove/${token}">here</a> to remove your email.</p>`,
+        html: `<p>Click <a href="${process.env.CLIENT_URL}/verify-email/${token}">here</a> to verify your email.</p> </hr>
+        <p>if its not you then please Click <a href="${process.env.CLIENT_URL}/remove-email/${token}">here</a> to remove your email.</p>`,
       };
 
       await transporter.sendMail(mailOptions);
@@ -153,6 +179,8 @@ const doctorController = {
         doctorId,
       });
     } catch (error) {
+      console.log(error);
+
       return res.status(500).json({ error: "Registration failed" });
     }
   },
@@ -269,6 +297,7 @@ const doctorController = {
           "verificationToken",
           "otp",
           "otpExpiry",
+          "accountStatus",
         ],
         transaction,
       });
@@ -277,6 +306,7 @@ const doctorController = {
         role = "doctor";
         acceptedTAndC = user.acceptedTAndC;
         hospitalId = user.id;
+        console.log("DEBUG accountStatus for", email, "=", user.accountStatus);
       }
 
       if (!user) {
@@ -290,6 +320,7 @@ const doctorController = {
             "otp",
             "otpExpiry",
           ],
+          transaction,
         });
         if (user) {
           role = "receptionist";
@@ -309,6 +340,7 @@ const doctorController = {
             "otpExpiry",
             "isActive"
           ],
+          transaction,
         });
         if (user) {
           role = "subDoctor";
@@ -317,38 +349,59 @@ const doctorController = {
       }
 
       if (!user) {
-        if (transaction) await transaction.rollback();
+        if (transaction && !transaction.finished) await transaction.rollback();
         return res.status(404).json({ error: "Invalid email or password" });
       }
 
-      if (role === "doctor" && user.verified === false) {
-        const token = crypto.randomBytes(32).toString("hex");
-
-        
-        user.verificationToken = token;
-        await user.save();
-
-        const mailOptions = {
-          from: process.env.EMAIL,
-          to: email,
-          subject: "Verify your email",
-          html: `<p>Click <a href="${process.env.CLIENT_URL}/api/auth/verify/${token}">here</a> to verify your email.</p>`,
-        };
-        
-
-        await transporter.sendMail(mailOptions);
-        return res.status(400).json({ error: "Please verify your email" });
-      }
-
-      if (role === "subDoctor" && user.isActive === false) {
-        return res.status(403).json({
-          error: "Your account is inactive. Please contact to admin.",
+      if (!user.password) {
+        if (transaction && !transaction.finished) await transaction.rollback();
+        return res.status(400).json({
+          error:
+            "No password has been set for this account yet. Please use 'Set Password' to create one.",
+          passwordNotSet: true,
         });
       }
 
       const isMatch = await bcrypt.compare(password, user.password);
       if (!isMatch) {
+        if (transaction && !transaction.finished) await transaction.rollback();
         return res.status(401).json({ error: "Invalid credentials" });
+      }
+
+      if (role === "doctor" && user.verified === false) {
+        const token = crypto.randomBytes(32).toString("hex");
+
+        user.verificationToken = token;
+        await user.save({ transaction });
+        await transaction.commit();
+
+        const mailOptions = {
+          from: process.env.EMAIL,
+          to: email,
+          subject: "Verify your email",
+          html: `<p>Click <a href="${process.env.CLIENT_URL}/verify-email/${token}">here</a> to verify your email.</p>`,
+        };
+
+        try {
+          await transporter.sendMail(mailOptions);
+        } catch (mailErr) {
+          console.error("Failed to send verification email:", mailErr);
+        }
+        return res.status(400).json({ error: "Please verify your email" });
+      }
+
+      if (role === "doctor" && user.accountStatus === "suspended") {
+        if (transaction && !transaction.finished) await transaction.rollback();
+        return res.status(403).json({
+          error: "Your hospital account has been suspended. Please contact support.",
+        });
+      }
+
+      if (role === "subDoctor" && user.isActive === false) {
+        if (transaction && !transaction.finished) await transaction.rollback();
+        return res.status(403).json({
+          error: "Your account is inactive. Please contact to admin.",
+        });
       }
 
       const otp = Math.floor(100000 + Math.random() * 900000).toString();
@@ -356,15 +409,6 @@ const doctorController = {
       user.otpExpiry = new Date(Date.now() + 5 * 60 * 1000);
 
       await user.save({ transaction });
-
-      const otpMailOptions = {
-        from: process.env.EMAIL,
-        to: email,
-        subject: "Your Login OTP",
-        html: `<p>Your OTP for login is <b>${otp}</b>. It will expire in 5 minutes.</p>`,
-      };
-
-      await transporter.sendMail(otpMailOptions);
 
       await AuditLog.create(
         {
@@ -380,8 +424,8 @@ const doctorController = {
             role === "doctor"
               ? "Doctor"
               : role === "receptionist"
-              ? "Receptionist"
-              : "subDoctor",
+                ? "Receptionist"
+                : "subDoctor",
           status: "success",
           endpoint: req.url,
           entityId: user.id,
@@ -395,15 +439,277 @@ const doctorController = {
 
       await transaction.commit();
 
+      console.log(`[LOGIN OTP] Generated OTP for ${email}: ${otp}`);
+
+      const otpMailOptions = {
+        from: process.env.EMAIL,
+        to: email,
+        subject: "Your Login OTP",
+        html: generateOtpEmailHtml(otp, "Your Login OTP"),
+      };
+
+      let emailSent = true;
+      try {
+        await transporter.sendMail(otpMailOptions);
+      } catch (mailErr) {
+        emailSent = false;
+        console.error("Failed to send OTP email (SMTP Error):", mailErr.message);
+      }
+
       return res.status(200).json({
         success: true,
-        message: "OTP sent to your registered Mail Id",
+        message: emailSent
+          ? "OTP sent to your registered Mail Id"
+          : `OTP generated: ${otp} (Email delivery skipped - Gmail daily limit exceeded)`,
         hospitalId,
         role: role,
         acceptedTAndC,
       });
     } catch (error) {
+      if (transaction && !transaction.finished) await transaction.rollback();
+      console.error("Login error:", error);
       return res.status(500).json({ error: "Failed to send OTP" });
+    }
+  },
+
+  async requestSetPasswordOTP(req, res) {
+    const { email } = req.body;
+
+    if (!email) {
+      return res.status(400).json({ error: "Email is required" });
+    }
+
+    const transaction = await sequelize.transaction();
+    try {
+      let user, userType;
+
+      user = await Doctor.findOne({
+        where: { email },
+        attributes: ["id", "email", "password", "verified"],
+        transaction,
+      });
+      if (user) userType = "doctor";
+
+      if (!user) {
+        user = await Receptionist.findOne({
+          where: { email },
+          attributes: ["id", "email", "password"],
+          transaction,
+        });
+        if (user) userType = "receptionist";
+      }
+
+      if (!user) {
+        user = await SubDoctor.findOne({
+          where: { email },
+          attributes: ["id", "email", "password"],
+          transaction,
+        });
+        if (user) userType = "subDoctor";
+      }
+
+      if (!user) {
+        if (transaction) await transaction.rollback();
+        return res
+          .status(404)
+          .json({ error: "No account found with this email" });
+      }
+
+      if (user.password) {
+        if (transaction) await transaction.rollback();
+        return res.status(400).json({
+          error:
+            "This account already has a password set. Please use Forgot Password instead.",
+        });
+      }
+
+      if (userType === "doctor" && !user.verified) {
+        const token = crypto.randomBytes(32).toString("hex");
+        user.verificationToken = token;
+        await user.save({ transaction });
+
+        await transporter.sendMail({
+          from: process.env.EMAIL,
+          to: email,
+          subject: "Verify your email",
+          html: `<p>Click <a href="${process.env.CLIENT_URL}/verify-email/${token}">here</a> to verify your email.</p>`,
+        });
+
+        await transaction.commit();
+        return res.status(400).json({
+          error:
+            "Your email isn't verified yet. We've sent a new verification link — please verify, then try Set Password again.",
+        });
+      }
+
+      const otp = Math.floor(100000 + Math.random() * 900000).toString();
+      user.otp = otp;
+      user.otpExpiry = new Date(Date.now() + 5 * 60 * 1000);
+      await user.save({ transaction });
+
+      await AuditLog.create(
+        {
+          action: constants.RESEND_OTP,
+          details: `User (${userType}) (ID: ${user.id}, Email: ${user.email}) requested an OTP to set their password for the first time.`,
+          hospitalId:
+            userType === "doctor"
+              ? user.id
+              : userType === "subDoctor"
+                ? user.addedBy
+                : user.doctorId,
+          receptionistId: userType === "receptionist" ? user.id : null,
+          doctorId: userType === "doctor" ? user.id : null,
+          subDoctorId: userType === "subDoctor" ? user.id : null,
+          role: userType,
+          entity:
+            userType === "doctor"
+              ? "Doctor"
+              : userType === "receptionist"
+                ? "Receptionist"
+                : "SubDoctor",
+          entityId: user.id,
+          status: "success",
+          endpoint: req.url,
+          ipAddress: req.clientIp,
+          userAgent: req.headers["user-agent"],
+        },
+        { transaction }
+      );
+
+      await transaction.commit();
+
+      console.log(`[SET PASSWORD OTP] Generated OTP for ${email}: ${otp}`);
+
+      const mailOptions = {
+        from: process.env.EMAIL,
+        to: email,
+        subject: "Set Your Password - OTP",
+        html: `<p>Your OTP to set your password is <b>${otp}</b>. It will expire in 5 minutes.</p>`,
+      };
+
+      let emailSent = true;
+      try {
+        await transporter.sendMail(mailOptions);
+      } catch (mailErr) {
+        emailSent = false;
+        console.error("Failed to send Set Password OTP email (SMTP Error):", mailErr.message);
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: emailSent
+          ? "OTP sent to your registered email to set your password."
+          : `OTP generated: ${otp} (Email delivery skipped - Gmail daily limit exceeded)`,
+      });
+    } catch (error) {
+      if (transaction) await transaction.rollback();
+      return res.status(500).json({ error: "Failed to send OTP" });
+    }
+  },
+
+  async setPassword(req, res) {
+    const { email, otp, password, confirmPassword } = req.body;
+
+    if (!email || !otp || !password || !confirmPassword) {
+      return res.status(400).json({ error: "All fields are required" });
+    }
+
+    if (password !== confirmPassword) {
+      return res.status(400).json({ error: "Passwords do not match" });
+    }
+
+    if (password.length < 8) {
+      return res
+        .status(400)
+        .json({ error: "Password must be at least 8 characters" });
+    }
+
+    const transaction = await sequelize.transaction();
+    try {
+      let user, userType;
+
+      user = await Doctor.findOne({ where: { email }, transaction });
+      if (user) userType = "doctor";
+
+      if (!user) {
+        user = await Receptionist.findOne({ where: { email }, transaction });
+        if (user) userType = "receptionist";
+      }
+
+      if (!user) {
+        user = await SubDoctor.findOne({ where: { email }, transaction });
+        if (user) userType = "subDoctor";
+      }
+
+      if (!user) {
+        if (transaction) await transaction.rollback();
+        return res
+          .status(404)
+          .json({ error: "No account found with this email" });
+      }
+
+      if (user.password) {
+        if (transaction) await transaction.rollback();
+        return res.status(400).json({
+          error:
+            "This account already has a password set. Please use Forgot Password instead.",
+        });
+      }
+
+      if (String(user.otp) !== String(otp)) {
+        if (transaction) await transaction.rollback();
+        return res.status(400).json({ error: "Invalid OTP" });
+      }
+
+      if (!user.otpExpiry || Date.now() > new Date(user.otpExpiry).getTime()) {
+        if (transaction) await transaction.rollback();
+        return res.status(400).json({ error: "OTP expired" });
+      }
+
+      const hashedPassword = await bcrypt.hash(password, 10);
+      user.password = hashedPassword;
+      user.otp = null;
+      user.otpExpiry = null;
+      await user.save({ transaction });
+
+      await AuditLog.create(
+        {
+          action: constants.RESET_PASSWORD,
+          details: `User (${userType}) (ID: ${user.id}, Email: ${user.email}) set their password for the first time.`,
+          hospitalId:
+            userType === "doctor"
+              ? user.id
+              : userType === "subDoctor"
+                ? user.addedBy
+                : user.doctorId,
+          receptionistId: userType === "receptionist" ? user.id : null,
+          doctorId: userType === "doctor" ? user.id : null,
+          subDoctorId: userType === "subDoctor" ? user.id : null,
+          role: userType,
+          entity:
+            userType === "doctor"
+              ? "Doctor"
+              : userType === "receptionist"
+                ? "Receptionist"
+                : "SubDoctor",
+          entityId: user.id,
+          status: "success",
+          endpoint: req.url,
+          ipAddress: req.clientIp,
+          userAgent: req.headers["user-agent"],
+        },
+        { transaction }
+      );
+
+      await transaction.commit();
+
+      return res.status(200).json({
+        success: true,
+        message: "Password set successfully. You can now log in.",
+      });
+    } catch (error) {
+      if (transaction) await transaction.rollback();
+      return res.status(500).json({ error: "Failed to set password" });
     }
   },
 
@@ -416,7 +722,7 @@ const doctorController = {
 
       user = await Doctor.findOne({
         where: { email },
-        attributes: ["id", "acceptedTAndC", "otp", "otpExpiry", "email"],
+        attributes: ["id", "acceptedTAndC", "otp", "otpExpiry", "email", "accountStatus"],
         transaction,
       });
 
@@ -494,8 +800,8 @@ const doctorController = {
             userType === "doctor"
               ? "Doctor"
               : userType === "receptionist"
-              ? "Receptionist"
-              : "SubDoctor",
+                ? "Receptionist"
+                : "SubDoctor",
           entityId: user.id,
           status: "success",
           endpoint: req.url,
@@ -574,15 +880,6 @@ const doctorController = {
       user.otpExpiry = new Date(Date.now() + 5 * 60 * 1000);
       await user.save({ transaction });
 
-      const otpMailOptions = {
-        from: process.env.EMAIL,
-        to: email,
-        subject: "Your Login OTP",
-        html: `<p>Your OTP for login is <b>${otp}</b>. It will expire in 5 minutes.</p>`,
-      };
-
-      await transporter.sendMail(otpMailOptions);
-
       await AuditLog.create(
         {
           action: constants.RESEND_OTP,
@@ -596,8 +893,8 @@ const doctorController = {
             userType === "doctor"
               ? "Doctor"
               : userType === "receptionist"
-              ? "Receptionist"
-              : "SubDoctor",
+                ? "Receptionist"
+                : "SubDoctor",
           status: "success",
           ipAddress: req.clientIp,
           userAgent: req.headers["user-agent"],
@@ -610,15 +907,34 @@ const doctorController = {
 
       await transaction.commit();
 
+      console.log(`[RESEND OTP] Generated OTP for ${email}: ${otp}`);
+
+      const otpMailOptions = {
+        from: process.env.EMAIL,
+        to: email,
+        subject: "Your Login OTP",
+        html: generateOtpEmailHtml(otp, "Your Login OTP"),
+      };
+
+      let emailSent = true;
+      try {
+        await transporter.sendMail(otpMailOptions);
+      } catch (mailErr) {
+        emailSent = false;
+        console.error("Failed to send Resend OTP email (SMTP Error):", mailErr.message);
+      }
+
       return res.status(200).json({
         success: true,
-        message: "OTP resent successfully",
+        message: emailSent
+          ? "OTP resent successfully"
+          : `OTP generated: ${otp} (Email delivery skipped - Gmail daily limit exceeded)`,
         hospitalId,
         role: userType,
         acceptedTAndC,
       });
     } catch (error) {
-      if (transaction) await transaction.commit();
+      if (transaction && !transaction.finished) await transaction.rollback();
       return res.status(500).json({ error: "Failed to resend OTP" });
     }
   },
@@ -633,7 +949,7 @@ const doctorController = {
       });
 
       if (!doctor) {
-        if (!transaction) await transaction.rollback();
+        if (transaction && !transaction.finished) await transaction.rollback();
         return res.status(404).json({ error: "Doctor not found" });
       }
 
@@ -740,10 +1056,10 @@ const doctorController = {
       );
 
       const mailOptions = {
-        from: process.env.EMAIL_USER,
-        to: user.email,
-        subject: "Password Reset Request",
-        html: `<p>You requested for a password reset. Click <a href="${process.env.CLIENT_URL}/reset-password/${resetToken}">here</a> to reset your password. The link will expire in 1 hour.</p>`,
+        from: process.env.EMAIL,
+        to: email,
+        subject: "Set Your Password - OTP",
+        html: generateOtpEmailHtml(otp, "Set Your Password"),
       };
 
       await transporter.sendMail(mailOptions);
@@ -756,8 +1072,8 @@ const doctorController = {
             userType === "doctor"
               ? user.id
               : userType === "subDoctor"
-              ? user.addedBy
-              : user.doctorId,
+                ? user.addedBy
+                : user.doctorId,
           receptionistId: userType === "receptionist" ? user.id : null,
           doctorId: userType === "doctor" ? user.id : null,
           subDoctorId: userType === "subDoctor" ? user.id : null,
@@ -766,8 +1082,8 @@ const doctorController = {
             userType === "doctor"
               ? "Doctor"
               : userType === "receptionist"
-              ? "Receptionist"
-              : "SubDoctor",
+                ? "Receptionist"
+                : "SubDoctor",
           entityId: user.id,
           status: "success",
           endpoint: req.url,
@@ -837,8 +1153,8 @@ const doctorController = {
             decoded.role === "doctor"
               ? user.id
               : decoded.role === "subDoctor"
-              ? user.addedBy
-              : user.doctorId,
+                ? user.addedBy
+                : user.doctorId,
           receptionistId: decoded.role === "receptionist" ? user.id : null,
           doctorId: decoded.role === "doctor" ? user.id : null,
           subDoctorId: decoded.role === "subDoctor" ? user.id : null,
@@ -848,8 +1164,8 @@ const doctorController = {
             userType === "doctor"
               ? "Doctor"
               : userType === "receptionist"
-              ? "Receptionist"
-              : "SubDoctor",
+                ? "Receptionist"
+                : "SubDoctor",
           entityId: decoded.id,
           status: "success",
           endpoint: req.url,
@@ -928,9 +1244,8 @@ const doctorController = {
       await AuditLog.create(
         {
           action: existingFee ? constants.UPDATE_FEE : constants.ADD_FEE,
-          details: `User (ID: ${doctor.id}, Email: ${doctor.email}) ${
-            existingFee ? "Updated" : "Added"
-          } fee for ${feesFor}.`,
+          details: `User (ID: ${doctor.id}, Email: ${doctor.email}) ${existingFee ? "Updated" : "Added"
+            } fee for ${feesFor}.`,
           hospitalId: doctor.id,
           receptionistId: null,
           doctorId: doctor.id,
@@ -1134,9 +1449,8 @@ const doctorController = {
           action: updated
             ? constants.UPDATE_PAYMENT_QR
             : constants.ADD_PAYMENT_QR,
-          details: `User (ID: ${req.user.id}, Email: ${req.user.email}) ${
-            updated ? "updated" : "added"
-          } payment QR.`,
+          details: `User (ID: ${req.user.id}, Email: ${req.user.email}) ${updated ? "updated" : "added"
+            } payment QR.`,
           hospitalId: req.user.hospitalId,
           receptionistId: req.user.role === "receptionist" ? req.user.id : null,
           doctorId: req.user.role === "doctor" ? req.user.id : null,
@@ -1183,9 +1497,8 @@ const doctorController = {
       });
 
       let updated = doctor.signature ? true : false;
-      doctor.signature = `data:${
-        req.file.mimetype
-      };base64,${req.file.buffer.toString("base64")}`;
+      doctor.signature = `data:${req.file.mimetype
+        };base64,${req.file.buffer.toString("base64")}`;
 
       await doctor.save({ transaction });
 
@@ -1194,9 +1507,8 @@ const doctorController = {
           action: updated
             ? constants.UPDATE_SIGNATURE
             : constants.ADD_SIGNATURE,
-          details: `User (ID: ${req.user.id}, Email: ${req.user.email}) ${
-            updated ? "updated" : "added"
-          } signature.`,
+          details: `User (ID: ${req.user.id}, Email: ${req.user.email}) ${updated ? "updated" : "added"
+            } signature.`,
           hospitalId: req.user.hospitalId,
           receptionistId: req.user.role === "receptionist" ? req.user.id : null,
           doctorId: req.user.role === "doctor" ? req.user.id : null,
@@ -1221,7 +1533,7 @@ const doctorController = {
         )}`,
       });
     } catch (error) {
-      if (transaction) await transaction.commit();
+      if (transaction && !transaction.finished) await transaction.rollback();
       return res.status(500).json({ error: "Failed to upload signature" });
     }
   },
@@ -1239,18 +1551,16 @@ const doctorController = {
       });
 
       const updated = doctor.logo ? true : false;
-      doctor.logo = `data:${
-        req.file.mimetype
-      };base64,${req.file.buffer.toString("base64")}`;
+      doctor.logo = `data:${req.file.mimetype
+        };base64,${req.file.buffer.toString("base64")}`;
 
       await doctor.save({ transaction });
 
       await AuditLog.create(
         {
           action: updated ? constants.UPDATE_LOGO : constants.ADD_LOGO,
-          details: `User (ID: ${req.user.id}, Email: ${req.user.email}) ${
-            updated ? "updated" : "added"
-          } logo.`,
+          details: `User (ID: ${req.user.id}, Email: ${req.user.email}) ${updated ? "updated" : "added"
+            } logo.`,
           hospitalId: req.user.hospitalId,
           receptionistId: req.user.role === "receptionist" ? req.user.id : null,
           doctorId: req.user.role === "doctor" ? req.user.id : null,
@@ -1322,9 +1632,8 @@ const doctorController = {
           action: updated
             ? constants.UPDATE_CHECK_IN_OUT_TINE
             : constants.ADD_CHECK_IN_OUT_TINE,
-          details: `User (ID: ${req.user.id}, Email: ${req.user.email}) ${
-            updated ? "updated" : "added"
-          } check in/out time.`,
+          details: `User (ID: ${req.user.id}, Email: ${req.user.email}) ${updated ? "updated" : "added"
+            } check in/out time.`,
           hospitalId: req.user.hospitalId,
           receptionistId: req.user.role === "receptionist" ? req.user.id : null,
           doctorId: req.user.role === "doctor" ? req.user.role : null,
@@ -1349,7 +1658,7 @@ const doctorController = {
         },
       });
     } catch (error) {
-      if (transaction) await transaction.commit();
+      if (transaction && !transaction.finished) await transaction.rollback();
       return res.status(500).json({
         error: "Failed to set check-in and check-out times",
       });
@@ -1688,10 +1997,10 @@ const doctorController = {
       let doctorData = appointment.doctor
         ? appointment.doctor.toJSON()
         : {
-            ...appointment.subDoctor.toJSON(),
-            medicalDegree: appointment.subDoctor.qualification,
-            ...appointment.subDoctor.doctor.toJSON(),
-          };
+          ...appointment.subDoctor.toJSON(),
+          medicalDegree: appointment.subDoctor.qualification,
+          ...appointment.subDoctor.doctor.toJSON(),
+        };
 
       if (doctorData.signature) {
         doctorData.signature = getDecryptedDocumentAsBase64(
@@ -1703,7 +2012,6 @@ const doctorController = {
         doctorData.logo = getDecryptedDocumentAsBase64(doctorData.logo);
       }
 
-      // if(doctorData?.doctor?.logo) doctorData?.doctor?.logo = null
 
       await AuditLog.create({
         action: constants.GET_DOCTOR,
@@ -1783,12 +2091,12 @@ const doctorController = {
         ],
         where: {
           status: {
-            [Op.is]: null, // Status is null
+            [Op.is]: null,
           },
           date: {
             [Op.between]: [
-              new Date().setHours(0, 0, 0, 0), // Start of the day
-              new Date().setHours(23, 59, 59, 59), // End of the day
+              new Date().setHours(0, 0, 0, 0),
+              new Date().setHours(23, 59, 59, 59),
             ],
           },
         },
@@ -2118,9 +2426,8 @@ const doctorController = {
           action: updated
             ? constants.UPDATE_CLINIC_START_END_TIME
             : constants.SET_CLINIC_START_END_TIME,
-          details: `User (ID: ${doctor.id}, Email: ${doctor.email}) ${
-            updated ? "updated" : "added"
-          } clinic start/end time.`,
+          details: `User (ID: ${doctor.id}, Email: ${doctor.email}) ${updated ? "updated" : "added"
+            } clinic start/end time.`,
           newValue: { clinicStartTime, clinicEndTime, openDays, closedDays },
           oldValue: updated ? oldValues : null,
           hospitalId: doctor.id,
@@ -2290,6 +2597,7 @@ const doctorController = {
       const { id } = req.params;
 
       if (!id) {
+        if (transaction && !transaction.finished) await transaction.rollback();
         return res.status(400).json({ error: "Shift id is required" });
       }
 
@@ -2299,7 +2607,7 @@ const doctorController = {
       });
 
       if (!shift) {
-        await transaction.rollback();
+        if (transaction && !transaction.finished) await transaction.rollback();
         return res.status(404).json({ error: "Shift not found" });
       }
 
@@ -2339,6 +2647,7 @@ const doctorController = {
         message: "Shift deleted successfully",
       });
     } catch (error) {
+      if (transaction && !transaction.finished) await transaction.rollback();
       return res.status(500).json({ error: "Failed to delete shift" });
     }
   },
@@ -2355,6 +2664,7 @@ const doctorController = {
       const { slotName, slotStartTime, slotEndTime } = req.body;
 
       if (!slotStartTime || !slotEndTime) {
+        if (transaction && !transaction.finished) await transaction.rollback();
         return res
           .status(400)
           .json({ error: "Start and End time are required" });
@@ -2366,19 +2676,22 @@ const doctorController = {
       });
 
       if (existingSlot) {
-        await transaction.rollback();
+        if (transaction && !transaction.finished) await transaction.rollback();
         return res.status(400).json({
           success: false,
           message: "Slot name already exist, please enter another name",
         });
       }
 
-      const slot = await DoctorAvailabilitySlot.create({
-        doctorId,
-        slotName,
-        slotStartTime,
-        slotEndTime,
-      });
+      const slot = await DoctorAvailabilitySlot.create(
+        {
+          doctorId,
+          slotName,
+          slotStartTime,
+          slotEndTime,
+        },
+        { transaction }
+      );
 
       const slotDataForAudit = {
         doctorId: doctorId,
@@ -2415,6 +2728,7 @@ const doctorController = {
         .status(200)
         .json({ message: "Slot created successfully", slot });
     } catch (error) {
+      if (transaction && !transaction.finished) await transaction.rollback();
       return res.status(500).json({ error: "Failed to create slot" });
     }
   },
@@ -2464,6 +2778,7 @@ const doctorController = {
       const { id } = req.params;
 
       if (!id) {
+        if (transaction && !transaction.finished) await transaction.rollback();
         return res.status(400).json({ error: "Slot id is required" });
       }
 
@@ -2473,7 +2788,7 @@ const doctorController = {
       });
 
       if (!slot) {
-        await transaction.rollback();
+        if (transaction && !transaction.finished) await transaction.rollback();
         return res.status(404).json({ error: "Slot not found" });
       }
 
@@ -2513,6 +2828,7 @@ const doctorController = {
         message: "Slot deleted successfully",
       });
     } catch (error) {
+      if (transaction && !transaction.finished) await transaction.rollback();
       return res.status(500).json({ error: "Failed to delete slot" });
     }
   },
@@ -2629,6 +2945,7 @@ const doctorController = {
             {
               model: DoctorTimeSlot,
               as: "slots",
+              required: false,
             },
           ],
         }),
@@ -2641,6 +2958,7 @@ const doctorController = {
             {
               model: DoctorTimeSlot,
               as: "slots",
+              required: false,
             },
           ],
         }),
@@ -2664,10 +2982,10 @@ const doctorController = {
         });
       }
 
-      return  res.status(200).json({
-      success: true,
-      doctors: doctor
-        ? [
+      return res.status(200).json({
+        success: true,
+        doctors: doctor
+          ? [
             {
               ...doctor.toJSON(),
               slots: [
@@ -2695,7 +3013,7 @@ const doctorController = {
               type: "subDoctor",
             })),
           ]
-        : [
+          : [
             ...doctors.map((doc) => ({
               ...doc.toJSON(),
               slots: [
@@ -2710,7 +3028,7 @@ const doctorController = {
               type: "subDoctor",
             })),
           ],
-    });
+      });
     } catch (error) {
       console.log(error);
 

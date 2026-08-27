@@ -13,7 +13,7 @@ module.exports = {
         type: Sequelize.INTEGER,
         allowNull: true,
         references: {
-          model: "Doctors",
+          model: "doctors",
           key: "id",
         },
         onUpdate: "CASCADE",

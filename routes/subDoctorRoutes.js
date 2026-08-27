@@ -26,7 +26,7 @@ router.get("/stats", authenticate(["doctor"]), subDoctorController.stats);
 
 router.get(
   "/:id",
-  authenticate(["doctor"]),
+ authenticate(["doctor", "subDoctor"]),
   subDoctorController.getSubDoctorById
 );
 

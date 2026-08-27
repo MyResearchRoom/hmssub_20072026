@@ -1,11 +1,12 @@
 const { max_sub_doctor } = require("../config/config");
-const { SubDoctor, Doctor, Receptionist, Appointment } = require("../models");
+const { SubDoctor, Doctor, Receptionist, Appointment, DoctorTimeSlot } = require("../models");
 const { Op } = require("sequelize");
 const bcrypt = require("bcryptjs");
 const { transformWithMapping } = require("../utils/transformWithMapping");
 const { decrypt } = require("../utils/cryptography");
 const { validateQueryParams } = require("../utils/validateQueryParams");
 const moment = require("moment-timezone");
+const { checkPlanLimit } = require("../services/subscriptionLimitService");
 
 const generateUniqueDoctorId = async (name) => {
   const nameParts = name.split(" ");
@@ -72,6 +73,15 @@ exports.createSubDoctor = async (req, res) => {
         .json({ error: "Email is already registered with another user." });
     }
 
+    const planLimit = await checkPlanLimit({
+      hospitalId: req.user.hospitalId,
+      resource: "doctors",
+    });
+
+    if (!planLimit.allowed) {
+      return res.status(planLimit.status).json(planLimit.response);
+    }
+
     const subDoctorCount = await SubDoctor.count({
       where: {
         addedBy: req.user.hospitalId,
@@ -101,14 +111,18 @@ exports.createSubDoctor = async (req, res) => {
       attributes: ["mapping"],
     });
 
-    const nameSearch = transformWithMapping(
-      name,
-      JSON.parse(decrypt(doctor.mapping)) || {}
-    );
-    const mobileSearch = transformWithMapping(
-      mobileNumber,
-      JSON.parse(decrypt(doctor.mapping)) || {}
-    );
+    let mappingObj = {};
+    if (doctor && doctor.mapping) {
+      try {
+        const decrypted = decrypt(doctor.mapping);
+        mappingObj = decrypted ? JSON.parse(decrypted) : {};
+      } catch (e) {
+        mappingObj = {};
+      }
+    }
+
+    const nameSearch = transformWithMapping(name, mappingObj);
+    const mobileSearch = transformWithMapping(mobileNumber, mappingObj);
 
     const uniqueId = await generateUniqueDoctorId(name);
     const hashedPassword = await bcrypt.hash(password, 10);
@@ -154,6 +168,8 @@ exports.createSubDoctor = async (req, res) => {
       },
     });
   } catch (error) {
+    console.log(error);
+    
     res.status(500).json({
       success: false,
       error: "Error creating sub doctor",
@@ -175,9 +191,19 @@ exports.getAllSubDoctors = async (req, res) => {
         attributes: ["mapping"],
       });
 
+      let searchMapping = {};
+      if (doctor && doctor.mapping) {
+        try {
+          const decrypted = decrypt(doctor.mapping);
+          searchMapping = decrypted ? JSON.parse(decrypted) : {};
+        } catch (e) {
+          searchMapping = {};
+        }
+      }
+
       const transformSearchTerm = transformWithMapping(
         searchTerm,
-        JSON.parse(decrypt(doctor.mapping)) || {}
+        searchMapping
       );
 
       whereClause[Op.or] = [
@@ -190,6 +216,12 @@ exports.getAllSubDoctors = async (req, res) => {
       whereClause.isActive = isActive === "true";
     }
 
+    const startOfDay = new Date();
+    startOfDay.setHours(0, 0, 0, 0);
+
+    const endOfDay = new Date();
+    endOfDay.setHours(23, 59, 59, 999);
+
     const subDoctors = await SubDoctor.findAndCountAll({
       where: whereClause,
       attributes: [
@@ -200,6 +232,25 @@ exports.getAllSubDoctors = async (req, res) => {
         "specialization",
         "qualification",
         "isActive",
+        "createdAt",
+      ],
+      include: [
+        {
+          model: DoctorTimeSlot,
+          as: "slots",
+          attributes: ["id", "slotName", "startTime", "endTime"],
+        },
+        {
+          model: Appointment,
+          as: "appointments",
+          attributes: ["id"],
+          where: {
+            date: {
+              [Op.between]: [startOfDay, endOfDay],
+            },
+          },
+          required: false,
+        },
       ],
       limit,
       offset,
@@ -237,16 +288,36 @@ exports.getSubDoctorById = async (req, res) => {
       });
     }
 
-    if (subDoctor.addedBy !== req.user.id) {
-      return res.status(403).json({ success: false, message: "Forbidden" });
+    // Doctor can access SubDoctors added by that doctor
+    if (
+      req.user.role === "doctor" &&
+      String(subDoctor.addedBy) !== String(req.user.id)
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: "Forbidden",
+      });
     }
 
-    res.status(200).json({
+    // SubDoctor can access only their own profile
+    if (
+      req.user.role === "subDoctor" &&
+      String(subDoctor.id) !== String(req.user.id)
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: "Forbidden",
+      });
+    }
+
+    return res.status(200).json({
       success: true,
       data: subDoctor,
     });
   } catch (error) {
-    res.status(500).json({
+    console.error("getSubDoctorById error:", error);
+
+    return res.status(500).json({
       success: false,
       error: "Error fetching sub doctor",
     });
@@ -315,14 +386,18 @@ exports.updateSubDoctor = async (req, res) => {
       attributes: ["mapping"],
     });
 
-    const nameSearch = transformWithMapping(
-      name,
-      JSON.parse(decrypt(doctor.mapping)) || {}
-    );
-    const mobileSearch = transformWithMapping(
-      mobileNumber,
-      JSON.parse(decrypt(doctor.mapping)) || {}
-    );
+    let updateMapping = {};
+    if (doctor && doctor.mapping) {
+      try {
+        const decrypted = decrypt(doctor.mapping);
+        updateMapping = decrypted ? JSON.parse(decrypted) : {};
+      } catch (e) {
+        updateMapping = {};
+      }
+    }
+
+    const nameSearch = transformWithMapping(name, updateMapping);
+    const mobileSearch = transformWithMapping(mobileNumber, updateMapping);
 
     const files = req.files || {};
     const updateData = {

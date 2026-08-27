@@ -57,7 +57,7 @@ const authorize = async (req, res, next) => {
     if (decoded.role === "doctor") {
       user = await Doctor.findOne({
         where: { id: decoded.id },
-        attributes: ["id", "name", "email", "mobileNumber"],
+        attributes: ["id", "name", "email", "mobileNumber", "accountStatus"],
       });
     } else if (decoded.role === "receptionist") {
       user = await Receptionist.findOne({
@@ -68,6 +68,12 @@ const authorize = async (req, res, next) => {
 
     if (!user) {
       return res.status(401).json({ error: "Invalid token. User not found." });
+    }
+
+    if (decoded.role === "doctor" && user.accountStatus === "suspended") {
+      return res.status(403).json({
+        error: "Access denied. Your hospital account has been suspended.",
+      });
     }
 
     req.user = {

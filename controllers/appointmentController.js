@@ -120,7 +120,7 @@ const patientController = {
 
       res.status(200).json({ message: "Parameters added successfully" });
     } catch (error) {
-      if (transaction) await transaction.commit();
+      if (transaction && !transaction.finished) await transaction.rollback();
       res.status(500).json({ error: "Failed to add parameters" });
     }
   },
@@ -501,14 +501,14 @@ const patientController = {
       req.query;
 
     try {
+      const targetDate = date ? date : moment().tz("Asia/Kolkata").format("YYYY-MM-DD");
       const appointmentWhere = {
         date: {
           [Op.between]: [
-            moment(date).tz("Asia/Kolkata").startOf("day").toDate(),
-            moment(date).tz("Asia/Kolkata").endOf("day").toDate(),
+            moment(targetDate).tz("Asia/Kolkata").startOf("day").toDate(),
+            moment(targetDate).tz("Asia/Kolkata").endOf("day").toDate(),
           ],
         },
-        "$patient.doctorId$": req.user.hospitalId,
       };
 
       if (req.user.role === "doctor" && !doctorId) {
@@ -517,10 +517,6 @@ const patientController = {
 
       if (req.user.role === "subDoctor") {
         appointmentWhere.subDoctorId = req.user.id;
-      }
-
-      if (req.user.role === "receptionist" && !doctorId) {
-        appointmentWhere.doctorId = req.user.hospitalId;
       }
 
       if (doctorId && (doctorType === "doctor" || doctorType === "subDoctor")) {
@@ -537,15 +533,26 @@ const patientController = {
         attributes: ["mapping"],
       });
 
+      const patientWhere = { doctorId: req.user.hospitalId };
+
       if (searchTerm && searchTerm.length > 0) {
+        let mappingObj = {};
+        if (doctor && doctor.mapping) {
+          try {
+            const decrypted = decrypt(doctor.mapping);
+            mappingObj = decrypted ? JSON.parse(decrypted) : {};
+          } catch (e) {
+            mappingObj = {};
+          }
+        }
         const transformSearchTerm = transformWithMapping(
           searchTerm,
-          JSON.parse(decrypt(doctor.mapping)) || {}
+          mappingObj
         );
 
-        appointmentWhere[Op.or] = [
-          { "$patient.patientId$": { [Op.like]: `%${transformSearchTerm}%` } },
-          { "$patient.nameSearch$": { [Op.like]: `%${transformSearchTerm}%` } },
+        patientWhere[Op.or] = [
+          { patientId: { [Op.like]: `%${transformSearchTerm}%` } },
+          { nameSearch: { [Op.like]: `%${transformSearchTerm}%` } },
         ];
       }
 
@@ -555,6 +562,8 @@ const patientController = {
           {
             model: Patient,
             as: "patient",
+            where: patientWhere,
+            required: true,
           },
         ],
         order: [
@@ -577,46 +586,44 @@ const patientController = {
           : null,
       }));
 
-      const includeOption = [
-        {
-          model: Patient,
-          as: "patient",
-        },
-      ];
-      const whereClause = {
-        "$patient.doctorId$": req.user.hospitalId,
-        date: {
-          [Op.between]: [
-            moment(date).tz("Asia/Kolkata").startOf("day").toDate(),
-            moment(date).tz("Asia/Kolkata").endOf("day").toDate(),
-          ],
-        },
+      const countWhere = {
+        ...appointmentWhere,
       };
 
       if ((doctorType || req.user.role) === "doctor") {
-        whereClause.doctorId = doctorId || req.user.id;
+        countWhere.doctorId = doctorId || req.user.id;
       } else if ((doctorType || req.user.role) === "subDoctor") {
-        whereClause.subDoctorId = doctorId || req.user.id;
+        countWhere.subDoctorId = doctorId || req.user.id;
       }
-      // if (doctorId && (doctorType === "doctor" || doctorType === "subDoctor")) {
-      //   whereClause[doctorType === "doctor" ? "doctorId" : "subDoctorId"] =
-      //     doctorId;
-      // }
 
       const [pendingCnt, completeCnt] = await Promise.all([
         Appointment.count({
           where: {
-            ...whereClause,
+            ...countWhere,
             status: null,
           },
-          include: includeOption,
+          include: [
+            {
+              model: Patient,
+              as: "patient",
+              where: patientWhere,
+              required: true,
+            },
+          ],
         }),
         Appointment.count({
           where: {
-            ...whereClause,
+            ...countWhere,
             status: "out",
           },
-          include: includeOption,
+          include: [
+            {
+              model: Patient,
+              as: "patient",
+              where: patientWhere,
+              required: true,
+            },
+          ],
         }),
       ]);
 
@@ -641,6 +648,7 @@ const patientController = {
         stats: { pendingCnt, completeCnt },
       });
     } catch (error) {
+      console.error("[getTodaysAppointments Error]:", error);
       res.status(500).json({ error: "Failed to get appointments" });
     }
   },
